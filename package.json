@@ -1,0 +1,40 @@
+{
+  "name": "benchmark-orm",
+  "description": "A benchmark between MikroORM and TypeORM and Prisma",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "rimraf dist && tsc -p tsconfig.json",
+    "cli:ts": "tsx --tsconfig ./tsconfig.json src/cli.ts",
+    "cli:js": "node dist/cli.js",
+    "prisma:generate": "prisma generate --config src/prisma/config.ts"
+  },
+  "dependencies": {
+    "@dotenvx/dotenvx": "^1.52.0",
+    "@mikro-orm/core": "^6.6.6",
+    "@mikro-orm/postgresql": "^6.6.6",
+    "@mikro-orm/reflection": "^6.6.6",
+    "@prisma/adapter-pg": "^7.3.0",
+    "@prisma/client": "^7.3.0",
+    "@prisma/extension-accelerate": "^3.0.1",
+    "env-var": "^7.5.0",
+    "pg": "^8.18.0",
+    "reflect-metadata": "^0.2.2",
+    "rimraf": "^6.1.2",
+    "tinybench": "^6.0.0",
+    "typeorm": "^0.3.28",
+    "yargs": "^18.0.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.3.14",
+    "@faker-js/faker": "^10.3.0",
+    "@types/node": "^25.2.2",
+    "@types/pg": "^8",
+    "@types/yargs": "^17.0.35",
+    "prisma": "^7.3.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.9.3"
+  },
+  "packageManager": "yarn@4.11.0"
+}
