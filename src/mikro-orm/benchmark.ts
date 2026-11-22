@@ -1,51 +1,40 @@
-import { faker } from '@faker-js/faker';
 import { defineConfig, MikroORM } from '@mikro-orm/postgresql';
 import { Bench } from 'tinybench';
-import type { ArgumentsCamelCase, Argv, CommandModule } from 'yargs';
+import type { ArgumentsCamelCase, CommandModule } from 'yargs';
 
-import { env } from '../environment.js';
-import { Address } from './entitites/address.entity.js';
-import { Customer } from './entitites/customer.entity.js';
-import { Order } from './entitites/order.entity.js';
-import { Product } from './entitites/product.entity.js';
+import { type BenchmarkArgs, benchmarkOptions } from '../benchmark-options.js';
+import { CustomerTable, createFixtures } from '../fixtures.js';
+import { variables } from '../variables.js';
+import { Address } from './entities/address.entity.js';
+import { Customer } from './entities/customer.entity.js';
+import { Order } from './entities/order.entity.js';
+import { Product } from './entities/product.entity.js';
 
-export default class BenchmarkCommand implements CommandModule {
+const DATABASE = 'mikro_orm_benchmark';
+
+export default class BenchmarkCommand implements CommandModule<object, BenchmarkArgs> {
   command = 'mikro-orm';
   describe = 'MikroORM benchmark';
+  builder = benchmarkOptions;
 
-  builder(args: Argv) {
-    args
-      .option('c', {
-        alias: 'count',
-        type: 'number',
-        desc: 'Number of entities per benchmark iteration',
-        default: 10_000,
-      })
-      .option('r', {
-        alias: 'rounds',
-        type: 'number',
-        desc: 'Number of benchmark iterations (runs) per task',
-        default: 10,
-      });
-
-    return args;
-  }
-
-  async handler(args: ArgumentsCamelCase<object>) {
+  async handler({ count, rounds }: ArgumentsCamelCase<BenchmarkArgs>) {
     const orm = await MikroORM.init(
       defineConfig({
-        dbName: 'mikro_orm_benchmark',
-        user: env.pg.user,
-        password: env.pg.password,
-        host: env.pg.host,
-        port: env.pg.port,
+        dbName: DATABASE,
+        user: variables.pg.user,
+        password: variables.pg.password,
+        host: variables.pg.host,
+        port: variables.pg.port,
         entities: [Customer, Address, Order, Product],
-        ensureDatabase: { truncate: true, create: true, clear: true },
       }),
     );
 
-    const count = <number>args.count;
-    const rounds = <number>args.rounds;
+    // Drop and recreate the tables on every run, like the Prisma benchmark does.
+    // ensureDatabase only creates the schema together with a new database, not in an existing one.
+    await orm.schema.refresh();
+
+    const table = await CustomerTable.connect(DATABASE);
+    const fixtures = createFixtures(table, count);
 
     const bench = new Bench({ name: 'MikroORM', iterations: rounds, warmupIterations: 2, warmup: true });
 
@@ -55,40 +44,27 @@ export default class BenchmarkCommand implements CommandModule {
       async () => {
         const em = orm.em.fork();
 
-        await em.insertMany(
-          Customer,
-          Array.from({ length: count }, () => ({
-            email: faker.internet.email(),
-            firstName: faker.person.firstName(),
-            lastName: faker.person.lastName(),
-          })),
-        );
+        await em.insertMany(Customer, fixtures.rows());
 
         em.clear();
       },
-      { async: true },
+      { async: true, ...fixtures.insert },
     );
 
-    // Unit of Work: create + persist in loop, then single flush.
+    // Unit of Work: create in loop (em.create persists by default, persistOnCreate: true), then single flush.
     bench.add(
       `persist ${count} customers via EntityManager`,
       async () => {
         const em = orm.em.fork();
 
-        for (let c = 0; c < count; c++) {
-          const customer = em.create(Customer, {
-            email: faker.internet.email(),
-            firstName: faker.person.firstName(),
-            lastName: faker.person.lastName(),
-          });
-
-          em.persist(customer);
+        for (const row of fixtures.rows()) {
+          em.create(Customer, row);
         }
 
         await em.flush();
         em.clear();
       },
-      { async: true },
+      { async: true, ...fixtures.insert },
     );
 
     bench.add(
@@ -98,7 +74,7 @@ export default class BenchmarkCommand implements CommandModule {
 
         await em.findAll(Customer);
       },
-      { async: true },
+      { async: true, ...fixtures.find },
     );
 
     bench.add(
@@ -109,7 +85,7 @@ export default class BenchmarkCommand implements CommandModule {
         const repository = em.getRepository(Customer);
         await repository.findAll();
       },
-      { async: true },
+      { async: true, ...fixtures.find },
     );
 
     bench.add(
@@ -123,7 +99,21 @@ export default class BenchmarkCommand implements CommandModule {
         await em.flush();
         em.clear();
       },
-      { async: true },
+      { async: true, ...fixtures.update },
+    );
+
+    // Same SQL for every ORM: one UPDATE per row by id, no RETURNING, in one transaction.
+    // nativeUpdate skips the onUpdate hook, so updatedAt is set explicitly.
+    bench.add(
+      `update ${count} customers one by one`,
+      async () => {
+        await orm.em.fork().transactional(async (em) => {
+          for (const row of fixtures.stored()) {
+            await em.nativeUpdate(Customer, { id: row.id }, { level: row.level + 1, updatedAt: new Date() });
+          }
+        });
+      },
+      { async: true, ...fixtures.update },
     );
 
     await bench.run();
@@ -131,6 +121,7 @@ export default class BenchmarkCommand implements CommandModule {
     console.log(`${bench.name} (${rounds} iterations, ${count.toLocaleString()} entities each)`);
     console.table(bench.table());
 
+    await table.close();
     await orm.close();
   }
 }

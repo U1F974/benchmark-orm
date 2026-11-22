@@ -1,18 +1,16 @@
 datasource db {
-  provider   = "postgresql"
-  extensions = [uuidOssp(map: "uuid-ossp")]
+  provider = "postgresql"
 }
 
 generator client {
   provider        = "prisma-client"
   compilerBuild   = "fast"
-  previewFeatures = ["postgresqlExtensions"]
   output          = "generated"
   runtime         = "nodejs"
 }
 
 model Customer {
-  id        String   @id @default(uuid()) @db.Uuid
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   firstName String   @map("first_name") @db.VarChar(255)
   lastName  String   @map("last_name") @db.VarChar(255)
   email     String   @db.VarChar(255)
@@ -27,7 +25,7 @@ model Customer {
 }
 
 model Address {
-  id         String   @id @default(uuid()) @db.Uuid
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   customerId String   @map("customer_id") @db.Uuid
   street     String   @db.VarChar(255)
   city       String   @db.VarChar(255)
@@ -42,7 +40,7 @@ model Address {
 }
 
 model Order {
-  id          String   @id @default(uuid()) @db.Uuid
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   customerId  String   @map("customer_id") @db.Uuid
   totalAmount Decimal  @map("total_amount") @db.Decimal
   status      String   @db.VarChar(9)
@@ -56,7 +54,7 @@ model Order {
 }
 
 model Product {
-  id        String   @id @default(uuid()) @db.Uuid
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name      String   @db.VarChar(255)
   price     Decimal  @db.Decimal
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()

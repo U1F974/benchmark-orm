@@ -1,52 +1,38 @@
-import { faker } from '@faker-js/faker';
 import { Bench } from 'tinybench';
 import { DataSource } from 'typeorm';
-import type { ArgumentsCamelCase, Argv, CommandModule } from 'yargs';
+import type { ArgumentsCamelCase, CommandModule } from 'yargs';
 
-import { env } from '../environment.js';
+import { type BenchmarkArgs, benchmarkOptions } from '../benchmark-options.js';
+import { CustomerTable, createFixtures } from '../fixtures.js';
+import { variables } from '../variables.js';
 import { Address } from './entities/address.entity.js';
 import { Customer } from './entities/customer.entity.js';
 import { Order } from './entities/order.entity.js';
 import { Product } from './entities/product.entity.js';
 
-export default class BenchmarkCommand implements CommandModule {
+const DATABASE = 'type_orm_benchmark';
+
+export default class BenchmarkCommand implements CommandModule<object, BenchmarkArgs> {
   command = 'typeorm';
   describe = 'TypeORM benchmark';
+  builder = benchmarkOptions;
 
-  builder(args: Argv) {
-    args
-      .option('c', {
-        alias: 'count',
-        type: 'number',
-        desc: 'Number of entities per benchmark iteration',
-        default: 10_000,
-      })
-      .option('r', {
-        alias: 'rounds',
-        type: 'number',
-        desc: 'Number of benchmark iterations (runs) per task',
-        default: 10,
-      });
-
-    return args;
-  }
-
-  async handler(args: ArgumentsCamelCase<object>) {
+  async handler({ count, rounds }: ArgumentsCamelCase<BenchmarkArgs>) {
     const dataSource = new DataSource({
       type: 'postgres',
-      host: env.pg.host,
-      port: env.pg.port,
-      username: env.pg.user,
-      password: env.pg.password,
-      database: 'type_orm_benchmark',
+      host: variables.pg.host,
+      port: variables.pg.port,
+      username: variables.pg.user,
+      password: variables.pg.password,
+      database: DATABASE,
       entities: [Customer, Address, Order, Product],
       synchronize: true,
     });
 
     await dataSource.initialize();
 
-    const count = <number>args.count;
-    const rounds = <number>args.rounds;
+    const table = await CustomerTable.connect(DATABASE);
+    const fixtures = createFixtures(table, count);
 
     const bench = new Bench({ name: 'TypeORM', iterations: rounds, warmupIterations: 2, warmup: true });
 
@@ -56,15 +42,9 @@ export default class BenchmarkCommand implements CommandModule {
       async () => {
         const repository = dataSource.getRepository(Customer);
 
-        await repository.insert(
-          Array.from({ length: count }, () => ({
-            email: faker.internet.email(),
-            firstName: faker.person.firstName(),
-            lastName: faker.person.lastName(),
-          })),
-        );
+        await repository.insert(fixtures.rows());
       },
-      { async: true },
+      { async: true, ...fixtures.insert },
     );
 
     // ORM-style: create entities + save(array).
@@ -73,18 +53,11 @@ export default class BenchmarkCommand implements CommandModule {
       async () => {
         const em = dataSource.createEntityManager();
 
-        const customers = em.create(
-          Customer,
-          Array.from({ length: count }, () => ({
-            email: faker.internet.email(),
-            firstName: faker.person.firstName(),
-            lastName: faker.person.lastName(),
-          })),
-        );
+        const customers = em.create(Customer, fixtures.rows());
 
         await em.save(customers);
       },
-      { async: true },
+      { async: true, ...fixtures.insert },
     );
 
     bench.add(
@@ -94,7 +67,7 @@ export default class BenchmarkCommand implements CommandModule {
 
         await em.find(Customer, {});
       },
-      { async: true },
+      { async: true, ...fixtures.find },
     );
 
     bench.add(
@@ -104,10 +77,10 @@ export default class BenchmarkCommand implements CommandModule {
 
         await repository.find({});
       },
-      { async: true },
+      { async: true, ...fixtures.find },
     );
 
-    // Analogous to Mikro-ORM: find all → mutate in memory → one save (no N update() in loop).
+    // Analogous to Mikro-ORM: find all -> mutate in memory -> one save (no N update() in loop).
     bench.add(
       `find and update ${count} customers via EntityManager`,
       async () => {
@@ -118,7 +91,20 @@ export default class BenchmarkCommand implements CommandModule {
 
         await em.save(customers);
       },
-      { async: true },
+      { async: true, ...fixtures.update },
+    );
+
+    // Same SQL for every ORM: one UPDATE per row by id, no RETURNING, in one transaction.
+    bench.add(
+      `update ${count} customers one by one`,
+      async () => {
+        await dataSource.transaction(async (em) => {
+          for (const row of fixtures.stored()) {
+            await em.update(Customer, { id: row.id }, { level: row.level + 1, updatedAt: new Date() });
+          }
+        });
+      },
+      { async: true, ...fixtures.update },
     );
 
     await bench.run();
@@ -126,6 +112,7 @@ export default class BenchmarkCommand implements CommandModule {
     console.log(`${bench.name} (${rounds} iterations, ${count.toLocaleString()} entities each)`);
     console.table(bench.table());
 
+    await table.close();
     await dataSource.destroy();
   }
 }

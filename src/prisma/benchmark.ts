@@ -1,45 +1,33 @@
-import { faker } from '@faker-js/faker';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Bench } from 'tinybench';
-import type { ArgumentsCamelCase, Argv, CommandModule } from 'yargs';
+import type { ArgumentsCamelCase, CommandModule } from 'yargs';
 
-import { env } from '../environment.js';
+import { type BenchmarkArgs, benchmarkOptions } from '../benchmark-options.js';
+import { CustomerTable, createFixtures } from '../fixtures.js';
+import { variables } from '../variables.js';
 import { PrismaClient } from './generated/client.js';
 import { migration } from './migration.js';
 
-export default class BenchmarkCommand implements CommandModule {
+const DATABASE = 'prisma_benchmark';
+
+export default class BenchmarkCommand implements CommandModule<object, BenchmarkArgs> {
   command = 'prisma';
   describe = 'Prisma benchmark';
+  builder = benchmarkOptions;
 
-  builder(args: Argv) {
-    args
-      .option('c', {
-        alias: 'count',
-        type: 'number',
-        desc: 'Number of entities per benchmark iteration',
-        default: 10_000,
-      })
-      .option('r', {
-        alias: 'rounds',
-        type: 'number',
-        desc: 'Number of benchmark iterations (runs) per task',
-        default: 10,
-      });
-
-    return args;
-  }
-
-  async handler(args: ArgumentsCamelCase<object>) {
+  async handler({ count, rounds }: ArgumentsCamelCase<BenchmarkArgs>) {
     const prisma = new PrismaClient({
       adapter: new PrismaPg({
-        connectionString: `postgresql://${env.pg.user}:${env.pg.password}@${env.pg.host}:${env.pg.port}/prisma_benchmark?schema=public`,
+        connectionString: `postgresql://${variables.pg.user}:${variables.pg.password}@${variables.pg.host}:${variables.pg.port}/${DATABASE}?schema=public`,
       }),
+      // With driver adapters $transaction([...]) has a 5 s timeout, 10k queries can exceed it on a busy machine.
+      transactionOptions: { timeout: 60_000 },
     });
 
-    const count = args.count as number;
-    const rounds = args.rounds as number;
-
     await migration(prisma);
+
+    const table = await CustomerTable.connect(DATABASE);
+    const fixtures = createFixtures(table, count);
 
     const bench = new Bench({ name: 'Prisma', iterations: rounds, warmupIterations: 2, warmup: true });
 
@@ -47,34 +35,18 @@ export default class BenchmarkCommand implements CommandModule {
     bench.add(
       `createMany ${count} customers`,
       async () => {
-        await prisma.customer.createMany({
-          data: Array.from({ length: count }, () => ({
-            email: faker.internet.email(),
-            firstName: faker.person.firstName(),
-            lastName: faker.person.lastName(),
-          })),
-        });
+        await prisma.customer.createMany({ data: fixtures.rows() });
       },
-      { async: true },
+      { async: true, ...fixtures.insert },
     );
 
     // ORM-style: N creates in one transaction (like persist + flush).
     bench.add(
       `create ${count} customers in transaction`,
       async () => {
-        await prisma.$transaction(
-          Array.from({ length: count }, () =>
-            prisma.customer.create({
-              data: {
-                email: faker.internet.email(),
-                firstName: faker.person.firstName(),
-                lastName: faker.person.lastName(),
-              },
-            }),
-          ),
-        );
+        await prisma.$transaction(fixtures.rows().map((data) => prisma.customer.create({ data })));
       },
-      { async: true },
+      { async: true, ...fixtures.insert },
     );
 
     bench.add(
@@ -82,22 +54,37 @@ export default class BenchmarkCommand implements CommandModule {
       async () => {
         await prisma.customer.findMany();
       },
-      { async: true },
+      { async: true, ...fixtures.find },
     );
 
-    // Find all → mutate in memory → update each in transaction (analogous to flush/save).
+    // Find all -> update each in transaction (analogous to flush/save).
     bench.add(
       `find and update ${count} customers`,
       async () => {
         const customers = await prisma.customer.findMany({ take: count });
 
         await prisma.$transaction(
-          customers.map((c: { id: string; level: number }) =>
-            prisma.customer.update({ where: { id: c.id }, data: { level: c.level++ } }),
+          customers.map((c) => prisma.customer.update({ where: { id: c.id }, data: { level: c.level + 1 } })),
+        );
+      },
+      { async: true, ...fixtures.update },
+    );
+
+    // Same SQL for every ORM: one UPDATE per row by id, no RETURNING, in one transaction.
+    // updateMany is used because update always returns the updated row.
+    bench.add(
+      `update ${count} customers one by one`,
+      async () => {
+        await prisma.$transaction(
+          fixtures.stored().map((row) =>
+            prisma.customer.updateMany({
+              where: { id: row.id },
+              data: { level: row.level + 1, updatedAt: new Date() },
+            }),
           ),
         );
       },
-      { async: true },
+      { async: true, ...fixtures.update },
     );
 
     await bench.run();
@@ -105,6 +92,7 @@ export default class BenchmarkCommand implements CommandModule {
     console.log(`${bench.name} (${rounds} iterations, ${count.toLocaleString()} entities each)`);
     console.table(bench.table());
 
+    await table.close();
     await prisma.$disconnect();
   }
 }
